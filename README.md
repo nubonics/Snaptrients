@@ -15,6 +15,7 @@ That makes the problem much more realistic.
 - baseline examples for each common meal
 - rough portion estimation
 - review screen before sync
+- local-first persistence in the browser
 - Cronometer integration later
 
 ## Recommended system design
@@ -40,12 +41,22 @@ Preferred order:
 2. browser automation fallback
 3. manual copy-ready structured log if needed
 
+## Current state
+
+The prototype now includes:
+
+- local browser storage for meal library data
+- meal creation form for custom foods
+- portion preset capture in grams
+- baseline gallery per meal
+- local image upload previews tied to meals
+- review-before-sync workflow scaffolding
+
 ## Next build steps
 
-- add actual photo upload UI
-- add local persistence for meal library data
+- add meal editing and deletion
 - add image analysis endpoint
-- add confirmation flow
+- add confirmation and correction flow
 - test Cronometer write path
 
 ## Run locally
