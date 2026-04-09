@@ -60,6 +60,16 @@ type MealDraft = {
   largeGrams: string;
 };
 
+type MatchResult = {
+  topMealId: string;
+  confidence: number;
+  reason: string;
+  alternatives: Array<{
+    mealId: string;
+    confidence: number;
+  }>;
+};
+
 const STORAGE_KEY = "cronometer-photo-helper.meals.v1";
 const PLACEHOLDER_GALLERY = [
   "https://images.unsplash.com/photo-1547592180-85f173990554?auto=format&fit=crop&w=1200&q=80",
@@ -175,7 +185,10 @@ export default function Home() {
   );
   const [uploads, setUploads] = useState<UploadState[]>([]);
   const [draft, setDraft] = useState<MealDraft>(emptyDraft);
+  const [editingMealId, setEditingMealId] = useState<string | null>(null);
   const [isHydrated, setIsHydrated] = useState(false);
+  const [matchResult, setMatchResult] = useState<MatchResult | null>(null);
+  const [matchStatus, setMatchStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
 
   useEffect(() => {
     try {
@@ -236,12 +249,14 @@ export default function Home() {
   function handleMealChange(mealId: string) {
     const meal = meals.find((item) => item.id === mealId);
     setSelectedMealId(mealId);
+    setMatchResult(null);
+    setMatchStatus("idle");
     if (meal) {
       setSelectedPortionLabel(meal.portionPresets[1]?.label ?? meal.portionPresets[0].label);
     }
   }
 
-  function handlePhotoUpload(event: ChangeEvent<HTMLInputElement>) {
+  async function handlePhotoUpload(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     if (!file || !selectedMeal || !selectedPortion) {
       return;
@@ -269,13 +284,76 @@ export default function Home() {
           : meal,
       ),
     );
+
+    await runMatcher(file.name, selectedMeal.id);
+  }
+
+  async function runMatcher(fileName: string, currentMealId: string) {
+    setMatchStatus("loading");
+    setMatchResult(null);
+
+    try {
+      const response = await fetch("/api/match-meal", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          fileName,
+          currentMealId,
+          meals: meals.map((meal) => ({
+            id: meal.id,
+            name: meal.name,
+            category: meal.category,
+            ingredients: meal.ingredients,
+            confidenceHint: meal.confidenceHint,
+          })),
+        }),
+      });
+
+      if (!response.ok) {
+        throw new Error("Match request failed");
+      }
+
+      const result = (await response.json()) as MatchResult;
+      setMatchResult(result);
+      setMatchStatus("ready");
+      setSelectedMealId(result.topMealId);
+    } catch {
+      setMatchStatus("error");
+    }
   }
 
   function handleDraftChange(field: keyof MealDraft, value: string) {
     setDraft((current) => ({ ...current, [field]: value }));
   }
 
-  function handleAddMeal() {
+  function startEditingMeal(meal: Meal) {
+    setEditingMealId(meal.id);
+    setDraft({
+      name: meal.name,
+      category: meal.category,
+      notes: meal.notes,
+      cronometerLabel: meal.cronometerLabel,
+      ingredients: meal.ingredients.join(", "),
+      nutrients: meal.nutrients.join(", "),
+      calories: String(meal.macros.calories),
+      protein: String(meal.macros.protein),
+      carbs: String(meal.macros.carbs),
+      fat: String(meal.macros.fat),
+      confidenceHint: meal.confidenceHint,
+      smallGrams: String(meal.portionPresets.find((preset) => preset.label === "Small")?.grams ?? ""),
+      mediumGrams: String(meal.portionPresets.find((preset) => preset.label === "Medium")?.grams ?? ""),
+      largeGrams: String(meal.portionPresets.find((preset) => preset.label === "Large")?.grams ?? ""),
+    });
+  }
+
+  function resetDraft() {
+    setDraft(emptyDraft);
+    setEditingMealId(null);
+  }
+
+  function handleSaveMeal() {
     const name = draft.name.trim();
     if (!name) {
       return;
@@ -287,8 +365,8 @@ export default function Home() {
       { id: "large", label: "Large", grams: Number(draft.largeGrams) || 0, multiplier: 1.2 },
     ].filter((preset) => preset.grams > 0);
 
-    const newMeal: Meal = {
-      id: slugify(name),
+    const nextMeal: Meal = {
+      id: editingMealId ?? slugify(name),
       name,
       category: draft.category.trim() || "Custom",
       notes: draft.notes.trim() || "Added from your custom meal library.",
@@ -305,22 +383,72 @@ export default function Home() {
         portionValues.length > 0
           ? portionValues
           : [{ id: "medium", label: "Medium", grams: 250, multiplier: 1 }],
-      baselineShots: 0,
+      baselineShots: editingMealId
+        ? meals.find((meal) => meal.id === editingMealId)?.baselineShots ?? 0
+        : 0,
       confidenceHint:
         draft.confidenceHint.trim() ||
         "Confidence will improve once you add a few baseline photos for this meal.",
-      gallery: [],
+      gallery: editingMealId
+        ? meals.find((meal) => meal.id === editingMealId)?.gallery ?? []
+        : [],
     };
 
-    setMeals((current) => [newMeal, ...current]);
-    setSelectedMealId(newMeal.id);
-    setSelectedPortionLabel(newMeal.portionPresets[0].label);
-    setDraft(emptyDraft);
+    setMeals((current) => {
+      if (editingMealId) {
+        return current.map((meal) => (meal.id === editingMealId ? nextMeal : meal));
+      }
+      return [nextMeal, ...current.filter((meal) => meal.id !== nextMeal.id)];
+    });
+
+    setSelectedMealId(nextMeal.id);
+    setSelectedPortionLabel(nextMeal.portionPresets[0].label);
+    resetDraft();
+  }
+
+  function handleDeleteMeal(mealId: string) {
+    const remainingMeals = meals.filter((meal) => meal.id !== mealId);
+    if (remainingMeals.length === 0) {
+      return;
+    }
+
+    setMeals(remainingMeals);
+
+    if (selectedMealId === mealId) {
+      setSelectedMealId(remainingMeals[0].id);
+      setSelectedPortionLabel(
+        remainingMeals[0].portionPresets[1]?.label ?? remainingMeals[0].portionPresets[0].label,
+      );
+    }
+
+    if (editingMealId === mealId) {
+      resetDraft();
+    }
+  }
+
+  function handleRemoveGalleryImage(mealId: string, imageUrl: string) {
+    setMeals((current) =>
+      current.map((meal) => {
+        if (meal.id !== mealId) {
+          return meal;
+        }
+        const nextGallery = meal.gallery.filter((image) => image !== imageUrl);
+        return {
+          ...meal,
+          gallery: nextGallery,
+          baselineShots: nextGallery.length,
+        };
+      }),
+    );
   }
 
   if (!selectedMeal || !selectedPortion) {
     return null;
   }
+
+  const matchedMeal = matchResult
+    ? meals.find((meal) => meal.id === matchResult.topMealId) ?? selectedMeal
+    : selectedMeal;
 
   return (
     <main className="min-h-screen bg-[radial-gradient(circle_at_top,#1f3a2f_0%,#0c1511_48%,#050806_100%)] text-zinc-50">
@@ -336,14 +464,14 @@ export default function Home() {
                 Turn your repeat meals into a trainable food library that can feed Cronometer.
               </h1>
               <p className="max-w-3xl text-base leading-7 text-zinc-300 sm:text-lg">
-                The app now keeps a local meal library in your browser, lets you create new meals, stores baseline galleries, and prepares each photo for a review-before-sync workflow.
+                The app now supports meal creation, editing, deletion, gallery cleanup, and a first-pass matcher API scaffold so we can start replacing manual selection with real meal suggestions.
               </p>
             </div>
 
             <div className="grid gap-4 sm:grid-cols-3">
               <StatCard label="Saved meals" value={String(meals.length)} />
               <StatCard label="Storage mode" value="Local-first" />
-              <StatCard label="Sync policy" value="Manual confirm" />
+              <StatCard label="Matcher status" value={matchStatus === "idle" ? "Ready" : matchStatus} />
             </div>
 
             <div className="rounded-3xl border border-white/10 bg-black/25 p-5">
@@ -422,7 +550,7 @@ export default function Home() {
               <div className="space-y-1">
                 <p className="font-medium text-white">Take or upload a meal photo</p>
                 <p className="text-sm leading-6 text-zinc-400">
-                  Uploading now also adds the image to that meal’s baseline gallery in local storage.
+                  Uploading now adds the image to the selected meal gallery and pings the first-pass matcher scaffold.
                 </p>
               </div>
               <span className="rounded-full bg-emerald-400/15 px-3 py-1 text-xs text-emerald-100">
@@ -459,14 +587,45 @@ export default function Home() {
                 <div className="flex items-start justify-between gap-4">
                   <div>
                     <p className="text-sm text-zinc-300">Review before sync</p>
-                    <h3 className="text-xl font-semibold text-white">{selectedMeal.name}</h3>
+                    <h3 className="text-xl font-semibold text-white">{matchedMeal.name}</h3>
                   </div>
                   <span className="rounded-full bg-white/8 px-3 py-1 text-xs text-zinc-200">
-                    {selectedMeal.baselineShots} baselines
+                    {matchedMeal.baselineShots} baselines
                   </span>
                 </div>
 
-                <p className="mt-2 text-sm leading-6 text-zinc-400">{selectedMeal.confidenceHint}</p>
+                <p className="mt-2 text-sm leading-6 text-zinc-400">{matchedMeal.confidenceHint}</p>
+
+                {matchResult && (
+                  <div className="mt-4 rounded-2xl border border-emerald-300/15 bg-emerald-300/10 p-4 text-sm text-emerald-100">
+                    <p className="font-medium">Matcher guess: {matchedMeal.name}</p>
+                    <p className="mt-1">
+                      Confidence {matchResult.confidence}% · {matchResult.reason}
+                    </p>
+                    {matchResult.alternatives.length > 0 && (
+                      <p className="mt-2 text-emerald-50/85">
+                        Alternatives: {matchResult.alternatives
+                          .map((alt) => {
+                            const meal = meals.find((item) => item.id === alt.mealId);
+                            return `${meal?.name ?? alt.mealId} (${alt.confidence}%)`;
+                          })
+                          .join(", ")}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {matchStatus === "loading" && (
+                  <div className="mt-4 rounded-2xl border border-white/8 bg-white/4 p-4 text-sm text-zinc-300">
+                    Running first-pass matcher...
+                  </div>
+                )}
+
+                {matchStatus === "error" && (
+                  <div className="mt-4 rounded-2xl border border-rose-300/15 bg-rose-300/10 p-4 text-sm text-rose-100">
+                    Match scaffold failed. The upload still saved locally.
+                  </div>
+                )}
 
                 <div className="mt-4 grid grid-cols-4 gap-2 text-sm text-zinc-300">
                   <MiniMetric label="Cal" value={String(estimatedMacros.calories)} />
@@ -477,14 +636,14 @@ export default function Home() {
 
                 <div className="mt-4 rounded-2xl border border-white/8 bg-white/4 p-4">
                   <p className="text-xs uppercase tracking-wide text-zinc-500">Cronometer mapping</p>
-                  <p className="mt-2 font-medium text-white">{selectedMeal.cronometerLabel}</p>
+                  <p className="mt-2 font-medium text-white">{matchedMeal.cronometerLabel}</p>
                   <p className="mt-1 text-sm text-zinc-400">
                     Portion preset: {selectedPortion.label}, about {selectedPortion.grams}g
                   </p>
                 </div>
 
                 <div className="mt-4 flex flex-wrap gap-2">
-                  {selectedMeal.ingredients.map((ingredient) => (
+                  {matchedMeal.ingredients.map((ingredient) => (
                     <span
                       key={ingredient}
                       className="rounded-full border border-white/10 bg-white/4 px-2.5 py-1 text-xs text-zinc-200"
@@ -513,7 +672,9 @@ export default function Home() {
               <div className="mb-4 flex items-center justify-between gap-4">
                 <div>
                   <p className="text-sm text-zinc-300">Meal library</p>
-                  <h2 className="text-2xl font-semibold">Create and manage your baseline meals</h2>
+                  <h2 className="text-2xl font-semibold">
+                    {editingMealId ? "Edit meal" : "Create and manage your baseline meals"}
+                  </h2>
                 </div>
                 <span className="text-xs text-zinc-400">Saved in this browser</span>
               </div>
@@ -552,16 +713,16 @@ export default function Home() {
 
               <div className="mt-5 flex flex-wrap gap-3">
                 <button
-                  onClick={handleAddMeal}
+                  onClick={handleSaveMeal}
                   className="rounded-full bg-emerald-400 px-4 py-2 text-sm font-medium text-emerald-950 transition hover:bg-emerald-300"
                 >
-                  Save meal to library
+                  {editingMealId ? "Save changes" : "Save meal to library"}
                 </button>
                 <button
-                  onClick={() => setDraft(emptyDraft)}
+                  onClick={resetDraft}
                   className="rounded-full border border-white/10 bg-white/4 px-4 py-2 text-sm font-medium text-white transition hover:bg-white/8"
                 >
-                  Clear form
+                  {editingMealId ? "Cancel edit" : "Clear form"}
                 </button>
               </div>
             </div>
@@ -570,24 +731,23 @@ export default function Home() {
               <div className="mb-4 flex items-center justify-between gap-4">
                 <div>
                   <p className="text-sm text-zinc-300">Personal library</p>
-                  <h2 className="text-2xl font-semibold">Baseline meals and portions</h2>
+                  <h2 className="text-2xl font-semibold">Meals, portions, and controls</h2>
                 </div>
-                <span className="text-xs text-zinc-400">Tap a meal above to use it</span>
+                <span className="text-xs text-zinc-400">Edit or delete as you refine your baseline</span>
               </div>
 
               <div className="space-y-3">
                 {meals.map((meal) => (
-                  <button
+                  <div
                     key={meal.id}
-                    onClick={() => handleMealChange(meal.id)}
-                    className={`w-full rounded-2xl border p-4 text-left transition ${
+                    className={`w-full rounded-2xl border p-4 transition ${
                       selectedMeal.id === meal.id
                         ? "border-emerald-300/35 bg-emerald-300/10"
-                        : "border-white/8 bg-black/25 hover:bg-black/30"
+                        : "border-white/8 bg-black/25"
                     }`}
                   >
                     <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-                      <div>
+                      <button onClick={() => handleMealChange(meal.id)} className="text-left">
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="font-medium text-white">{meal.name}</h3>
                           <span className="rounded-full bg-white/8 px-2.5 py-1 text-[11px] uppercase tracking-wide text-zinc-300">
@@ -595,9 +755,21 @@ export default function Home() {
                           </span>
                         </div>
                         <p className="mt-2 text-sm leading-6 text-zinc-400">{meal.notes}</p>
-                      </div>
-                      <div className="rounded-2xl border border-white/8 bg-white/4 px-3 py-2 text-xs text-zinc-300">
-                        {meal.baselineShots} baseline photos
+                      </button>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          onClick={() => startEditingMeal(meal)}
+                          className="rounded-full border border-white/10 bg-white/4 px-3 py-2 text-xs font-medium text-white transition hover:bg-white/8"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          onClick={() => handleDeleteMeal(meal.id)}
+                          disabled={meals.length === 1}
+                          className="rounded-full border border-rose-300/20 bg-rose-300/10 px-3 py-2 text-xs font-medium text-rose-100 transition hover:bg-rose-300/20 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          Delete
+                        </button>
                       </div>
                     </div>
 
@@ -629,7 +801,7 @@ export default function Home() {
                         </div>
                       </div>
                     </div>
-                  </button>
+                  </div>
                 ))}
               </div>
             </div>
@@ -659,6 +831,15 @@ export default function Home() {
                         unoptimized
                         className="aspect-[4/3] w-full object-cover"
                       />
+                      <div className="flex items-center justify-between border-t border-white/8 px-3 py-2 text-xs text-zinc-300">
+                        <span>Baseline {index + 1}</span>
+                        <button
+                          onClick={() => handleRemoveGalleryImage(selectedMeal.id, imageUrl)}
+                          className="rounded-full border border-rose-300/20 bg-rose-300/10 px-2.5 py-1 text-rose-100 transition hover:bg-rose-300/20"
+                        >
+                          Remove
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -692,20 +873,20 @@ export default function Home() {
               <h2 className="mt-1 text-2xl font-semibold">What comes next</h2>
               <div className="mt-5 grid gap-3">
                 <BuildStep
-                  title="1. Add meal editing and delete controls"
-                  detail="Right now you can create meals, but the next useful thing is editing and pruning the library cleanly."
+                  title="1. Replace mock matcher with real vision"
+                  detail="The API route is scaffolded. Next we swap in a vision model that compares uploaded images against your known foods."
                 />
                 <BuildStep
-                  title="2. Add image analysis endpoint"
-                  detail="Use a vision model to propose the best meal match from your known foods instead of manual selection."
+                  title="2. Add portion correction flow"
+                  detail="Once the match is suggested, let you nudge the portion up or down before syncing."
                 />
                 <BuildStep
-                  title="3. Add manual correction flow"
-                  detail="Let you quickly fix a wrong match or edit ingredients before syncing anything."
-                />
-                <BuildStep
-                  title="4. Wire Cronometer sync"
+                  title="3. Add Cronometer sync"
                   detail="Use an API if possible, otherwise browser automation as the practical fallback."
+                />
+                <BuildStep
+                  title="4. Add user auth and cloud storage"
+                  detail="If you want this on your phone long term, we should move beyond browser-only local storage."
                 />
               </div>
             </div>

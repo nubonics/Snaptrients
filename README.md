@@ -46,18 +46,19 @@ Preferred order:
 The prototype now includes:
 
 - local browser storage for meal library data
-- meal creation form for custom foods
+- meal creation, editing, and deletion
 - portion preset capture in grams
-- baseline gallery per meal
+- baseline gallery per meal with image removal
 - local image upload previews tied to meals
+- first-pass matcher API scaffold
 - review-before-sync workflow scaffolding
 
 ## Next build steps
 
-- add meal editing and deletion
-- add image analysis endpoint
+- replace the matcher scaffold with real image analysis
 - add confirmation and correction flow
 - test Cronometer write path
+- decide whether to keep local-only storage or move to a backend
 
 ## Run locally
 
